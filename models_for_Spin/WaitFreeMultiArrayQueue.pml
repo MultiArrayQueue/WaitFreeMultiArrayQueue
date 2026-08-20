@@ -7,14 +7,11 @@
  * An exhaustive verification with more than 2 concurrent operations
  * reaches feasibility limits and requires bitstate hashing (-DBITSTATE).
  *
- * Keep in mind that all possible temporal interleaves
- * of all participating threads will be tested
- * (this is where the BlockingMultiArrayQueue is simpler
- * because there the threads cannot interleave "inside").
+ * Keep in mind that all possible temporal interleaves of the atomic steps
+ * of the operations in the concurrent threads will be tested.
  *
- * Control the number of concurrent processes by editing
- * THREAD_0/1/2_OPS_COUNT and thread_0/1/2_ops
- * and WRITERS and READERS below.
+ * Control the operations run by the concurrent threads 0/1/2 by editing
+ * THREAD_0/1/2_OPS_COUNT and thread_0/1/2_ops and ENQUEUES and DEQUEUES below.
  *
  * Recommend to always set a memory limit, e.g.
  *
@@ -23,7 +20,7 @@
  *    ./pan
  *
  * A random simulation with Spin, on the contrary,
- * can have a much higher number of concurrent processes:
+ * can have a much higher number of operations in the concurrent threads:
  *
  *    spin WaitFreeMultiArrayQueue.pml
  *
@@ -95,20 +92,21 @@ short cntDequeueEmpty = 0;
 // MAXIMUM_CAPACITY = SUM( SIZES OF ALL ARRAYS )
 #define MAXIMUM_CAPACITY (1+2+4)
 
-// NUM_THRDS = number of threads (in real code up to 64 threads are possible (results from 6 bits of lowTid))
+// NUM_THRDS = number of threads (in the real implementation up to 64 threads will be possible (due to 6 bits of lowTid))
 #define NUM_THRDS 3
 
 short nextPhase = 0;  // the (atomic) variable from which the phase numbers are drawn
 
 // one element in the state array
 // 4 bits + 60 bit phase + 64 bit value = 128 bit (to be CASed with CMPXCHG16B)
+// (note: these bit-layouts are for the real implementation, not for this Promela model)
 typedef OpDesc {
     short value = 0;  // the actual payload (this model assigns the same value as phase to it)
-    short phase = 0;
-    bool  enqueue = false;
-    bool  fullOrEmpty = false;
-    bool  pending = false;
-    bool  inProgress = false;  // to throw an exception when multiple threads enter under one tid
+    short phase = 0;  // the phase number as in the Kogan & Petrank Queue
+    bool  enqueue = false;  // Enqueue or Dequeue
+    bool  fullOrEmpty = false;  // result == full/empty
+    bool  pending = false;  // the pending flag as in the Kogan & Petrank Queue
+    bool  inProgress = false;  // used to guard that no multiple threads enter under one TID
 }
 
 // the state array itself
@@ -119,8 +117,8 @@ typedef element {
     // high 128 bits
     // 6 bit divertToRix + 1 bit + 57 bit round + 64 bit value = 128 bit (to be CASed with CMPXCHG16B)
     short highValue = 0;  // the actual payload
-    short highRound = 0;  // to prevent the ABA problem
-    bool  highDirty = false;  // to skip the "round minus one" test in freshly allocated (clean) elements
+    short highRound = 0;  // round number to prevent the ABA problem
+    bool  highDirty = false;  // // false: element part is in fresh state (after the ring allocation), true: written at least once
     byte  highDivertToRix = 0;  // to which ring to divert after this element (0 == do not divert)
     // low 128 bits
     // 6 bit tid + 1 bit + 57 bit round + 1 bit unused + 3 bits + 60 bit phase = 128 bit (to be CASed with CMPXCHG16B)
@@ -128,8 +126,8 @@ typedef element {
     bool  lowEnqueue = false;  // Enqueue or Dequeue
     bool  lowFullEmpty = false;  // last result == full/empty
     bool  lowFullEmptyFinished = false;  // last result == full/empty has been helped to finish
-    short lowRound = 0;  // to prevent the ABA problem
-    bool  lowDirty = false;  // to skip the "round minus one" test in freshly allocated (clean) elements
+    short lowRound = 0;  // round number to prevent the ABA problem
+    bool  lowDirty = false;  // // false: element part is in fresh state (after the ring allocation), true: written at least once
     byte  lowTid = 0;  // thread index (index into the state array)
 }
 
@@ -141,7 +139,7 @@ typedef array {
 // the rings array
 array rings[1 + CNT_ALLOWED_EXTENSIONS];
 
-// this models the allocation of the rings array (in Promela arrays can only be statically allocated)
+// this models the allocations of the rings in the rings array (needed because arrays can only be statically allocated in Promela)
 short ringsAllocMemory[1 + CNT_ALLOWED_EXTENSIONS] = 0;
 
 // one element of the diversions array
@@ -1155,7 +1153,7 @@ help_finish_read_element_high :
             // Let's distinguish two possibilities:
             //
             // A) Our copy of the writer position is "now" still the same as in memory.
-            //    But then we have the correct elementHighDivertToRix, because we must have read the already linearized element (high)
+            //    But then we have the correct elementHighDivertToRix, because we must have read the already written element (high)
             //    including the eventual new diversion (which is in elementHighDivertToRix)
             //    (remember: state was read before element (high)).
             //
@@ -1201,7 +1199,7 @@ help_finish_read_element_high :
                 // Let's distinguish two possibilities:
                 //
                 // A) Our copy of the writer position is "now" still the same as in memory.
-                //    But then we have the correct elementHighDivertToRix, because we must have read the already linearized element (high)
+                //    But then we have the correct elementHighDivertToRix, because we must have read the already written element (high)
                 //    including the eventual new diversion (which is in elementHighDivertToRix)
                 //    (remember: we are lagging behind elementHighRound).
                 //
@@ -1365,8 +1363,8 @@ help_finish_check_if_new_diversion :
                 //
                 // is it possible that the divertToRix is already there but the new ring is not yet allocated
                 // (i.e. the extension helping is not yet finished)? Answer yes: this is possible.
-                // But if this happens, then there must have been a successful element (high) CAS on a different *) element than on our
-                // copy of the writer in the stationary state, which means that there must also have been a successful element (high) CAS
+                // But if this happens, then there must have been a successful element (high) CAS on a different *) element than
+                // on our copy of the writer position, which means that there must also have been a successful element (high) CAS
                 // on our copy of the writer position before, so our element (high) CAS will fail, so we can stop here.
                 // (actually we must stop here to avoid dereferencing a null pointer.)
                 //
