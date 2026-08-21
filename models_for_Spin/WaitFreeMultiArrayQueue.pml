@@ -479,6 +479,7 @@ enqueue_read_element_low :
             :: else;
             fi
 
+            // if the effective position is lagging one (or more) round(s) behind the successful linearizer,
             // align the effective position (more precisely: only its round) to the successful linearizer
             if
             :: (effectiveRound != elementLowRound) ->
@@ -486,6 +487,18 @@ enqueue_read_element_low :
                 printf("TID %d helpLinearizeTid %d aligning effective position round to %d\n", ownTid, helpLinearizeTid, elementLowRound);
                 origEffectiveRound = elementLowRound;
                 effectiveRound = elementLowRound;
+
+                // if we have aligned the effective position (i.e. jumped the round forward)
+                // and are going to help finish an Enqueue, then we have to re-read the reader position
+                // to ensure correct checking whether to add a new diversion on the element
+                if
+                :: (elementLowEnqueue) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) needs re-reading of the reader position\n", ownTid, helpLinearizeTid);
+                    needReReadReader = true;
+                }
+                :: else;
+                fi
             }
             :: else;
             fi
@@ -697,6 +710,7 @@ dequeue_read_element_low :
             :: else;
             fi
 
+            // if the effective position is lagging one (or more) round(s) behind the successful linearizer,
             // align the effective position (more precisely: only its round) to the successful linearizer
             if
             :: (effectiveRound != elementLowRound) ->
