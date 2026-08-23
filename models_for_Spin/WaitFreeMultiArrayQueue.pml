@@ -445,12 +445,12 @@ enqueue_read_element_low :
             :: (statePhase != elementLowPhase) ->
             {
                 printf("TID %d helpLinearizeTid %d (enqueue) going to help a different operation (tid %d phase %d) finish full/empty\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
-                goto help_full_empty_re_read_state;  // re-reading from state is needed
+                goto help_full_empty_re_read_state;  // help finish full/empty + re-reading from state is needed
             }
             :: else ->
             {
                 printf("TID %d helpLinearizeTid %d (enqueue) going to help the operation finish full/empty\n", ownTid, helpLinearizeTid);
-                goto help_full_empty_cas_state;
+                goto help_full_empty_cas_state;  // help finish full/empty
             }
             fi
         }
@@ -460,6 +460,9 @@ enqueue_read_element_low :
 
         if
         // if the writer position is in its transient state (or lagging even more)
+        // Explanation:
+        //   NOT if element is one round below (the main-stream case: can enqueue (or Queue full))
+        //   AND NOT if element is clean (can enqueue)
         :: ((effectiveRound != (1 + elementLowRound)) && elementLowDirty) ->
         {
             printf("TID %d helpLinearizeTid %d (enqueue) transient/lagging state in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
@@ -481,6 +484,8 @@ enqueue_read_element_low :
 
             // if the effective position is lagging one (or more) round(s) behind the successful linearizer,
             // align the effective position (more precisely: only its round) to the successful linearizer
+            // (note that inferring the newer effective position from the successful linearizer has the
+            // same effect as reading it again at some time point between its original reading and "now")
             if
             :: (effectiveRound != elementLowRound) ->
             {
@@ -490,7 +495,6 @@ enqueue_read_element_low :
 
                 // if we have aligned the effective position (i.e. jumped the round forward)
                 // and are going to help finish an Enqueue, then we have to re-read the reader position
-                // to ensure correct checking whether to add a new diversion on the element
                 if
                 :: (elementLowEnqueue) ->
                 {
@@ -510,12 +514,12 @@ enqueue_read_element_low :
                 :: (statePhase != elementLowPhase) ->
                 {
                     printf("TID %d helpLinearizeTid %d (enqueue) going to help finish a different Enqueue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
-                    goto help_finish_re_read_state;  // re-reading from state is needed
+                    goto help_finish_re_read_state;  // help finish + re-reading from state is needed
                 }
                 :: else ->
                 {
                     printf("TID %d helpLinearizeTid %d (enqueue) going to help finish the operation\n", ownTid, helpLinearizeTid);
-                    goto help_finish_read_element_high;
+                    goto help_finish_read_element_high;  // help finish
                 }
                 fi
             }
@@ -526,7 +530,7 @@ enqueue_read_element_low :
                 // As the Dequeue finish helping does not need the "opposite" position, the reading order writer -> reader
                 // causes no harm and so no re-reading of the reader is needed.
 
-                goto help_finish_re_read_state;  // re-reading from state is needed
+                goto help_finish_re_read_state;  // help finish + re-reading from state is needed
             }
             fi
         }
@@ -572,6 +576,7 @@ enqueue_read_element_low :
 
                     assert(0 != ringsAllocMemory[CNT_ALLOWED_EXTENSIONS]);  // this can happen only in the fully-extended state
 
+                    // Going to help finish a Dequeue, so the effective position now becomes the reader position:
                     // writer position has higher round than reader position, so round alignment is needed.
                     origEffectiveRound = oppositeRound;
                     effectiveRound = oppositeRound;
@@ -579,7 +584,7 @@ enqueue_read_element_low :
                     // And: as the Dequeue finish helping does not need the "opposite" position, the reading order writer -> reader
                     // causes no harm and so no re-reading of the reader is needed.
 
-                    goto help_finish_re_read_state;  // re-reading from state is needed
+                    goto help_finish_re_read_state;  // help finish + re-reading from state is needed
                 }
                 :: else ->  // the main-stream case
                 {
@@ -672,12 +677,12 @@ dequeue_read_element_low :
             :: (statePhase != elementLowPhase) ->
             {
                 printf("TID %d helpLinearizeTid %d (dequeue) going to help a different operation (tid %d phase %d) finish full/empty\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
-                goto help_full_empty_re_read_state;  // re-reading from state is needed
+                goto help_full_empty_re_read_state;  // help finish full/empty + re-reading from state is needed
             }
             :: else ->
             {
                 printf("TID %d helpLinearizeTid %d (dequeue) going to help the operation finish full/empty\n", ownTid, helpLinearizeTid);
-                goto help_full_empty_cas_state;
+                goto help_full_empty_cas_state;  // help finish full/empty
             }
             fi
         }
@@ -688,7 +693,7 @@ dequeue_read_element_low :
         if
         // if the reader position is in its transient state (or lagging even more)
         // Explanation:
-        //   NOT if same round and the last operation was Enqueue (the main-stream case: going to dequeue enqueued elements)
+        //   NOT if same round and the last operation was Enqueue (the main-stream case: can dequeue)
         //   AND NOT if element is one round below (Queue empty)
         //   AND NOT if element is clean (Queue empty)
         :: (((effectiveRound != elementLowRound) || (false == elementLowEnqueue)) && (effectiveRound != (1 + elementLowRound)) && elementLowDirty) ->
@@ -712,6 +717,8 @@ dequeue_read_element_low :
 
             // if the effective position is lagging one (or more) round(s) behind the successful linearizer,
             // align the effective position (more precisely: only its round) to the successful linearizer
+            // (note that inferring the newer effective position from the successful linearizer has the
+            // same effect as reading it again at some time point between its original reading and "now")
             if
             :: (effectiveRound != elementLowRound) ->
             {
@@ -729,10 +736,13 @@ dequeue_read_element_low :
 
                 // We have read the positions in the order reader -> writer and now we switch to helping an Enqueue
                 // (which needs the positions to have been read in the opposite order): do an extra step of re-reading the reader position.
+                // We might also have (above) aligned the effective position (i.e. jumped the round forward),
+                // and if we are now switching to help finish an Enqueue, i.e. the effective position now becomes the writer position,
+                // then that situation also requires re-reading the reader position.
 
                 needReReadReader = true;
 
-                goto help_finish_re_read_state;  // re-reading from state is needed
+                goto help_finish_re_read_state;  // help finish + re-reading from state is needed
             }
             :: else ->  // the last linearized operation on that element was Dequeue
             {
@@ -740,12 +750,12 @@ dequeue_read_element_low :
                 :: (statePhase != elementLowPhase) ->
                 {
                     printf("TID %d helpLinearizeTid %d (dequeue) going to help finish a different Dequeue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
-                    goto help_finish_re_read_state;  // re-reading from state is needed
+                    goto help_finish_re_read_state;  // help finish + re-reading from state is needed
                 }
                 :: else ->
                 {
                     printf("TID %d helpLinearizeTid %d (dequeue) going to help finish the operation\n", ownTid, helpLinearizeTid);
-                    goto help_finish_read_element_high;
+                    goto help_finish_read_element_high;  // help finish
                 }
                 fi
             }
@@ -766,6 +776,7 @@ dequeue_read_element_low :
                 {
                     printf("TID %d helpLinearizeTid %d (dequeue) going to first help finish Enqueue (tid %d phase %d) to its stationary state\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
 
+                    // Going to help finish an Enqueue, so the effective position now becomes the writer position:
                     // the rounds match, so no round alignment is needed
 
                     // But: We have read the positions in the order reader -> writer and now we switch to helping an Enqueue
@@ -773,7 +784,7 @@ dequeue_read_element_low :
 
                     needReReadReader = true;
 
-                    goto help_finish_re_read_state;  // re-reading from state is needed
+                    goto help_finish_re_read_state;  // help finish + re-reading from state is needed
                 }
                 :: else ->  // the main-stream case
                 {
@@ -1038,11 +1049,11 @@ cas_element_low :
                 if
                 :: (statePhase != elementLowPhase) ->  // the operation linearized by somebody else is not our intended operation
                 {
-                    goto help_full_empty_re_read_state;  // re-reading from state is needed
+                    goto help_full_empty_re_read_state;  // help finish full/empty + re-reading from state is needed
                 }
                 :: else ->  // is our intended operation
                 {
-                    goto help_full_empty_cas_state;
+                    goto help_full_empty_cas_state;  // help finish full/empty
                 }
                 fi
             }
@@ -1059,13 +1070,27 @@ cas_element_low :
 
             // the regular case (not full/empty)
 
+            // if the effective position is lagging one (or more) round(s) behind the successful linearizer,
             // align the effective position (more precisely: only its round) to the successful linearizer
+            // (note that inferring the newer effective position from the successful linearizer has the
+            // same effect as reading it again at some time point between its original reading and "now")
             if
             :: (effectiveRound != elementLowRound) ->
             {
                 printf("TID %d helpLinearizeTid %d aligning effective position round to %d\n", ownTid, helpLinearizeTid, elementLowRound);
                 origEffectiveRound = elementLowRound;
                 effectiveRound = elementLowRound;
+
+                // if we have aligned the effective position (i.e. jumped the round forward)
+                // and are going to help finish an Enqueue, then we have to re-read the reader position
+                if
+                :: (elementLowEnqueue) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) needs re-reading of the reader position\n", ownTid, helpLinearizeTid);
+                    needReReadReader = true;
+                }
+                :: else;
+                fi
             }
             :: else;
             fi
@@ -1090,11 +1115,11 @@ cas_element_low :
             if
             :: (statePhase != elementLowPhase) ->  // the operation linearized by somebody else is not our intended operation
             {
-                goto help_finish_re_read_state;  // re-reading from state is needed
+                goto help_finish_re_read_state;  // help finish + re-reading from state is needed
             }
             :: else ->  // is our intended operation
             {
-                goto help_finish_read_element_high;
+                goto help_finish_read_element_high;  // help finish
             }
             fi
         }
@@ -1263,6 +1288,13 @@ help_finish_re_read_reader :
     /*TLWACCH*/
 
     // re-read the reader position into "opposite"
+    //
+    // The inclusion of this step is controlled by the flag needReReadReader.
+    // By setting this flag, the upstream code says that the positions have not been read in the order writer -> reader
+    // and that the situation needs be rectified by re-reading the reader position "now".
+    // The order writer -> reader is necessary in downstream code for helping to finish an Enqueue
+    // (more specifically: in checking whether to add a new diversion on the element).
+
     atomic
     {
         assert(true == elementLowEnqueue);  // follows from above
