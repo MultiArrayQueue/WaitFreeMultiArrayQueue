@@ -8,13 +8,15 @@ The garbage-freedom in the steady state makes this Queue wait-free unconditional
 (that would disturb the wait-freedom) is involved in there.
 
 This work has been inspired by the [Kogan & Petrank Queue](https://csaws.cs.technion.ac.il/~erez/Papers/wfquque-ppopp.pdf)
-in the sense that the linearization operations themselves will be helped by other threads if the helpee has a phase number
-lower than (or equal to) the phase number of the helper, but not if it has a higher (i.e. newer) phase number.
+in the sense that the linearization operations themselves will be helped by other threads if the helpee has a **lower phase number**
+than (or equal to) the phase number of the helper, but **not** if it has a higher (i.e. newer) phase number.
 This prevents a scenario which is possible in Queues that are "just" Lock-Free, namely that a thread cannot make progress
-with its own operation because it is constantly "occupied" with helping other threads.
-The reason why this cannot happen in the Wait-Free Queue is: When a thread cannot make progress with its own operation,
-its phase number becomes older and older (i.e. lower and lower compared with the new phase numbers of new operations in the other threads),
-up to the point when all other threads are obliged to help (only) him, thus ensuring his Wait-Free progress.
+with its own operation because it is constantly/indefinitely "occupied" with helping other threads.
+The reason why this cannot happen in this Wait-Free Queue is: When a thread cannot make progress with its own operation,
+its phase number becomes older and older (i.e. lower and lower compared with the others, because existing operations finish
+and new operations in the other threads come in with higher phase numbers), eventually up to the point when it becomes the lowest one,
+leading finally to a situation that for any other thread to proceed, it must first help him, thus ensuring his progress
+in a bounded number of steps.
 
 Other actions (that do not constitute linearization points) can be helped by other threads too.
 Metaphorically, the algorithm can be seen as a "big carousel" of linearization helping and helping to finish already linearized operations.
