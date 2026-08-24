@@ -8,16 +8,22 @@ The garbage-freedom in the steady state makes this Queue wait-free unconditional
 (that would disturb the wait-freedom) is involved in there.
 
 This work has been inspired by the [Kogan & Petrank Queue](https://csaws.cs.technion.ac.il/~erez/Papers/wfquque-ppopp.pdf)
-in the sense that the linearization operations themselves can be helped by other threads if the helpee has a phase number
-lower than (or equal to) the phase number of the helper. Other actions (that do not constitute linearization points)
-can be helped by other threads too. Metaphorically, the algorithms can be seen as a "big carousel" of linearization helping
-and helping to finish already linearized operations.
+in the sense that the linearization operations themselves will be helped by other threads if the helpee has a phase number
+lower than (or equal to) the phase number of the helper, but not if it has a higher (i.e. newer) phase number.
+This prevents a scenario which is possible in Queues that are "just" Lock-Free, namely that a thread cannot make progress
+with its own operation because it is constantly "occupied" with helping other threads.
+The reason why this cannot happen in the Wait-Free Queue is: When a thread cannot make progress with its own operation,
+its phase number becomes older and older (i.e. lower and lower compared with the new phase numbers of new operations in the other threads),
+up to the point when all other threads are obliged to help (only) him, thus ensuring his Wait-Free progress.
 
-To illustrate the principle by an extreme (but possible) execution path: A thread begins its operation by drawing a new phase number
-and registering the operation in the **state** array. Immediately after that it goes asleep. In the meantime
-other threads help linearize and finish the registered operations. When the bespoke thread wakes up,
-it "goes round" the **state** array and finds that all operations with phase numbers up to (and including) its phase number
-are already done, some eventually already replaced by new operations (with higher phase numbers).
+Other actions (that do not constitute linearization points) can be helped by other threads too.
+Metaphorically, the algorithm can be seen as a "big carousel" of linearization helping and helping to finish already linearized operations.
+
+To illustrate this all-inclusive helping principle by an extreme (but possible) execution path:
+A thread begins its operation by drawing a new phase number and registering the operation in the **state** array.
+Immediately after that it goes asleep. In the meantime other threads help linearize and finish the registered operations.
+When the bespoke thread wakes up, it "goes round" the **state** array and finds that all operations with phase numbers up to
+(and including) its phase number are already done, some eventually already replaced by new operations (with higher phase numbers).
 So without having done any "real work", the thread can successfully return.
 
 The bound on the number of execution steps depends on the number of active threads (this is inherited from the Kogan & Petrank Queue).
