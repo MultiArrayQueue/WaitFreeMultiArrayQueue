@@ -94,6 +94,10 @@ From the above follows that the Wait-Free Queue has double memory consumption co
 which means quadruple memory consumption compared with the original
 [Java Queues](https://github.com/MultiArrayQueue/MultiArrayQueue).
 
+## Paper
+
+[Paper that describes the Lock-Free and Wait-Free Multi-Array Queues](https://MultiArrayQueue.github.io/Paper_LF_WF_MultiArrayQueues.pdf)
+
 ## Does Wait-Free require Garbage-Free?
 
 [Discussion on Reddit here](https://www.reddit.com/r/computerscience/comments/1v3fy44/does_waitfree_require_garbagefree/)
