@@ -124,8 +124,8 @@ typedef element {
     // 6 bit tid + 1 bit + 57 bit round + 1 bit unused + 3 bits + 60 bit phase = 128 bit (to be CASed with CMPXCHG16B)
     short lowPhase = 0;  // the phase number
     bool  lowEnqueue = false;  // Enqueue or Dequeue
-    bool  lowFullEmpty = false;  // last result == full/empty
-    bool  lowFullEmptyFinished = false;  // last result == full/empty has been helped to finish
+    bool  lowFullOrEmpty = false;  // last result == full/empty
+    bool  lowFullOrEmptyFinished = false;  // last result == full/empty has been helped to finish
     short lowRound = 0;  // round number to prevent the ABA problem
     bool  lowDirty = false;  // // false: element part is in fresh state (after the ring allocation), true: written at least once
     byte  lowTid = 0;  // thread index (index into the state array)
@@ -200,8 +200,8 @@ proctype thread(byte ownTid; bool onlyOneSingleEnqueue; bool onlyOneSingleDequeu
     byte  elementHighDivertToRix;
     short elementLowPhase;  // element (low part) at the effective position
     bool  elementLowEnqueue;
-    bool  elementLowFullEmpty;
-    bool  elementLowFullEmptyFinished;
+    bool  elementLowFullOrEmpty;
+    bool  elementLowFullOrEmptyFinished;
     short elementLowRound;
     bool  elementLowDirty;
     byte  elementLowTid;  // (TID of the finish helpee (may be the same or different from the linearization helpee))
@@ -428,18 +428,18 @@ enqueue_read_element_low :
 
         assert(effectiveIx < ringsAllocMemory[effectiveRix]);  // check that the array is allocated and we are not out of its bounds
 
-        elementLowPhase             = rings[effectiveRix].elements[effectiveIx].lowPhase;
-        elementLowEnqueue           = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
-        elementLowFullEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullEmpty;
-        elementLowFullEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished;
-        elementLowRound             = rings[effectiveRix].elements[effectiveIx].lowRound;
-        elementLowDirty             = rings[effectiveRix].elements[effectiveIx].lowDirty;
-        elementLowTid               = rings[effectiveRix].elements[effectiveIx].lowTid;
+        elementLowPhase               = rings[effectiveRix].elements[effectiveIx].lowPhase;
+        elementLowEnqueue             = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
+        elementLowFullOrEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty;
+        elementLowFullOrEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished;
+        elementLowRound               = rings[effectiveRix].elements[effectiveIx].lowRound;
+        elementLowDirty               = rings[effectiveRix].elements[effectiveIx].lowDirty;
+        elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
 
         assert((effectiveRound <= (1 + elementLowRound)) || (false == elementLowDirty));
 
         if
-        :: (elementLowFullEmpty && (false == elementLowFullEmptyFinished)) ->  // element contains not-yet-finished state full/empty
+        :: (elementLowFullOrEmpty && (false == elementLowFullOrEmptyFinished)) ->  // element contains not-yet-finished state full/empty
         {
             if
             :: (statePhase != elementLowPhase) ->
@@ -454,7 +454,7 @@ enqueue_read_element_low :
             }
             fi
         }
-        // (elementLowFullEmpty && elementLowFullEmptyFinished) is good for going forward
+        // (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) is good for going forward
         :: else;
         fi
 
@@ -476,7 +476,7 @@ enqueue_read_element_low :
             if
             :: ((effectiveRound == writerPositionRound) && (effectiveRix == writerPositionRix) && (effectiveIx == writerPositionIx)) ->
             {
-                assert(false == elementLowFullEmpty);
+                assert(false == elementLowFullOrEmpty);
                 assert((effectiveRound != (1 + readerPositionRound)) || (effectiveRix != readerPositionRix) || (effectiveIx != readerPositionIx));
             }
             :: else;
@@ -660,18 +660,18 @@ dequeue_read_element_low :
 
         assert(effectiveIx < ringsAllocMemory[effectiveRix]);  // check that the array is allocated and we are not out of its bounds
 
-        elementLowPhase             = rings[effectiveRix].elements[effectiveIx].lowPhase;
-        elementLowEnqueue           = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
-        elementLowFullEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullEmpty;
-        elementLowFullEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished;
-        elementLowRound             = rings[effectiveRix].elements[effectiveIx].lowRound;
-        elementLowDirty             = rings[effectiveRix].elements[effectiveIx].lowDirty;
-        elementLowTid               = rings[effectiveRix].elements[effectiveIx].lowTid;
+        elementLowPhase               = rings[effectiveRix].elements[effectiveIx].lowPhase;
+        elementLowEnqueue             = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
+        elementLowFullOrEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty;
+        elementLowFullOrEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished;
+        elementLowRound               = rings[effectiveRix].elements[effectiveIx].lowRound;
+        elementLowDirty               = rings[effectiveRix].elements[effectiveIx].lowDirty;
+        elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
 
         assert((effectiveRound <= (1 + elementLowRound)) || (false == elementLowDirty));
 
         if
-        :: (elementLowFullEmpty && (false == elementLowFullEmptyFinished)) ->  // element contains not-yet-finished state full/empty
+        :: (elementLowFullOrEmpty && (false == elementLowFullOrEmptyFinished)) ->  // element contains not-yet-finished state full/empty
         {
             if
             :: (statePhase != elementLowPhase) ->
@@ -686,7 +686,7 @@ dequeue_read_element_low :
             }
             fi
         }
-        // (elementLowFullEmpty && elementLowFullEmptyFinished) is good for going forward
+        // (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) is good for going forward
         :: else;
         fi
 
@@ -709,7 +709,7 @@ dequeue_read_element_low :
             if
             :: ((effectiveRound == readerPositionRound) && (effectiveRix == readerPositionRix) && (effectiveIx == readerPositionIx)) ->
             {
-                assert(false == elementLowFullEmpty);
+                assert(false == elementLowFullOrEmpty);
                 assert((effectiveRound != writerPositionRound) || (effectiveRix != writerPositionRix) || (effectiveIx != writerPositionIx));
             }
             :: else;
@@ -898,13 +898,13 @@ cas_element_low :
     atomic
     {
         if
-        :: ((elementLowPhase             == rings[effectiveRix].elements[effectiveIx].lowPhase)
-         && (elementLowEnqueue           == rings[effectiveRix].elements[effectiveIx].lowEnqueue)
-         && (elementLowFullEmpty         == rings[effectiveRix].elements[effectiveIx].lowFullEmpty)
-         && (elementLowFullEmptyFinished == rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished)
-         && (elementLowRound             == rings[effectiveRix].elements[effectiveIx].lowRound)
-         && (elementLowDirty             == rings[effectiveRix].elements[effectiveIx].lowDirty)
-         && (elementLowTid               == rings[effectiveRix].elements[effectiveIx].lowTid)) ->
+        :: ((elementLowPhase               == rings[effectiveRix].elements[effectiveIx].lowPhase)
+         && (elementLowEnqueue             == rings[effectiveRix].elements[effectiveIx].lowEnqueue)
+         && (elementLowFullOrEmpty         == rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty)
+         && (elementLowFullOrEmptyFinished == rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished)
+         && (elementLowRound               == rings[effectiveRix].elements[effectiveIx].lowRound)
+         && (elementLowDirty               == rings[effectiveRix].elements[effectiveIx].lowDirty)
+         && (elementLowTid                 == rings[effectiveRix].elements[effectiveIx].lowTid)) ->
         {
             // the element (low part) CAS succeeded
             sawElementLowTidAlive = true;
@@ -921,21 +921,21 @@ cas_element_low :
             :: else;
             fi
 
-            rings[effectiveRix].elements[effectiveIx].lowPhase             = statePhase;
-            rings[effectiveRix].elements[effectiveIx].lowEnqueue           = stateEnqueue;
-            rings[effectiveRix].elements[effectiveIx].lowFullEmpty         = isNowFullOrEmpty;
-            rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished = false;
-            rings[effectiveRix].elements[effectiveIx].lowRound             = (isNowFullOrEmpty -> elementLowRound : effectiveRound);
-            rings[effectiveRix].elements[effectiveIx].lowDirty             = (isNowFullOrEmpty -> elementLowDirty : true);
-            rings[effectiveRix].elements[effectiveIx].lowTid               = helpLinearizeTid;
+            rings[effectiveRix].elements[effectiveIx].lowPhase               = statePhase;
+            rings[effectiveRix].elements[effectiveIx].lowEnqueue             = stateEnqueue;
+            rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty         = isNowFullOrEmpty;
+            rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished = false;
+            rings[effectiveRix].elements[effectiveIx].lowRound               = (isNowFullOrEmpty -> elementLowRound : effectiveRound);
+            rings[effectiveRix].elements[effectiveIx].lowDirty               = (isNowFullOrEmpty -> elementLowDirty : true);
+            rings[effectiveRix].elements[effectiveIx].lowTid                 = helpLinearizeTid;
 
-            elementLowPhase             = statePhase;
-            elementLowEnqueue           = stateEnqueue;
-            elementLowFullEmpty         = isNowFullOrEmpty;
-            elementLowFullEmptyFinished = false;
-            elementLowRound             = (isNowFullOrEmpty -> elementLowRound : effectiveRound);
-            elementLowDirty             = (isNowFullOrEmpty -> elementLowDirty : true);
-            elementLowTid               = helpLinearizeTid;
+            elementLowPhase               = statePhase;
+            elementLowEnqueue             = stateEnqueue;
+            elementLowFullOrEmpty         = isNowFullOrEmpty;
+            elementLowFullOrEmptyFinished = false;
+            elementLowRound               = (isNowFullOrEmpty -> elementLowRound : effectiveRound);
+            elementLowDirty               = (isNowFullOrEmpty -> elementLowDirty : true);
+            elementLowTid                 = helpLinearizeTid;
 
             // success of the element (low part) CAS is the linearization point
             if
@@ -986,17 +986,17 @@ cas_element_low :
         {
             printf("TID %d helpLinearizeTid %d linearization failed in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
 
-            elementLowPhase             = rings[effectiveRix].elements[effectiveIx].lowPhase;
-            elementLowEnqueue           = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
-            elementLowFullEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullEmpty;
-            elementLowFullEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished;
-            elementLowRound             = rings[effectiveRix].elements[effectiveIx].lowRound;
-            elementLowDirty             = rings[effectiveRix].elements[effectiveIx].lowDirty;
-            elementLowTid               = rings[effectiveRix].elements[effectiveIx].lowTid;
+            elementLowPhase               = rings[effectiveRix].elements[effectiveIx].lowPhase;
+            elementLowEnqueue             = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
+            elementLowFullOrEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty;
+            elementLowFullOrEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished;
+            elementLowRound               = rings[effectiveRix].elements[effectiveIx].lowRound;
+            elementLowDirty               = rings[effectiveRix].elements[effectiveIx].lowDirty;
+            elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
 
             // Asserts study to understand "who could have caused the linearization CAS to fail"
             if
-            :: (elementLowFullEmpty) ->  // a full/empty linearization by somebody else
+            :: (elementLowFullOrEmpty) ->  // a full/empty linearization by somebody else
             {
                 if
                 :: (elementLowEnqueue) ->  // in Enqueue (i.e. "full")
@@ -1044,7 +1044,7 @@ cas_element_low :
 
             if
             // the operation linearized by somebody else was full/empty (and the full/empty helping is not yet finished)
-            :: (elementLowFullEmpty && (false == elementLowFullEmptyFinished)) ->
+            :: (elementLowFullOrEmpty && (false == elementLowFullOrEmptyFinished)) ->
             {
                 if
                 :: (statePhase != elementLowPhase) ->  // the operation linearized by somebody else is not our intended operation
@@ -1058,7 +1058,7 @@ cas_element_low :
                 fi
             }
             // the operation linearized by somebody else was full/empty (and the full/empty helping is already finished)
-            :: (elementLowFullEmpty && elementLowFullEmptyFinished) ->
+            :: (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) ->
             {
                 // assert that the state array is not pending anymore or contains already a new operation
                 assert((false == state[elementLowTid].pending) || (elementLowPhase < state[elementLowTid].phase));
@@ -2029,29 +2029,29 @@ help_full_empty_cas_element_low :
 
     /*TLWACCH*/
 
-    // 16-byte CAS on element (low part) to set lowFullEmptyFinished
+    // 16-byte CAS on element (low part) to set lowFullOrEmptyFinished
 
     atomic
     {
-        assert(true == elementLowFullEmpty);
+        assert(true == elementLowFullOrEmpty);
 
         if
-        :: ((elementLowPhase             == rings[effectiveRix].elements[effectiveIx].lowPhase)
-         && (elementLowEnqueue           == rings[effectiveRix].elements[effectiveIx].lowEnqueue)
-         && (elementLowFullEmpty         == rings[effectiveRix].elements[effectiveIx].lowFullEmpty)
-         && (elementLowFullEmptyFinished == rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished)
-         && (elementLowRound             == rings[effectiveRix].elements[effectiveIx].lowRound)
-         && (elementLowDirty             == rings[effectiveRix].elements[effectiveIx].lowDirty)
-         && (elementLowTid               == rings[effectiveRix].elements[effectiveIx].lowTid)) ->
+        :: ((elementLowPhase               == rings[effectiveRix].elements[effectiveIx].lowPhase)
+         && (elementLowEnqueue             == rings[effectiveRix].elements[effectiveIx].lowEnqueue)
+         && (elementLowFullOrEmpty         == rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty)
+         && (elementLowFullOrEmptyFinished == rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished)
+         && (elementLowRound               == rings[effectiveRix].elements[effectiveIx].lowRound)
+         && (elementLowDirty               == rings[effectiveRix].elements[effectiveIx].lowDirty)
+         && (elementLowTid                 == rings[effectiveRix].elements[effectiveIx].lowTid)) ->
         {
             printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: element (low) CAS succeeded in rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
 
-            // Why the lowFullEmptyFinished flag?
-            // Assume we wouldn't have this flag and would only clear the lowFullEmpty flag here.
+            // Why the lowFullOrEmptyFinished flag?
+            // Assume we wouldn't have this flag and would only clear the lowFullOrEmpty flag here.
             // In the case of Dequeue (i.e. the empty result), the situation would then be undistinguishable from a regular Dequeue,
             // so other threads would try to help it including shifting the reader position forward (which would be wrong).
 
-            rings[effectiveRix].elements[effectiveIx].lowFullEmptyFinished = true;
+            rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished = true;
         }
         :: else ->
         {
@@ -2084,7 +2084,7 @@ help_full_empty_cas_element_low :
 
             // Remark: If we have not seen elementLowPhase alive, then the stronger assert above might not hold:
             // Imagine Thread A linearized full/empty for elementLowPhase and helped finish it up to (and including)
-            // the state array CAS, but the setting of lowFullEmptyFinished in the element (low) is yet outstanding.
+            // the state array CAS, but the setting of lowFullOrEmptyFinished in the element (low) is yet outstanding.
             // Thread B (the owner of elementLowPhase) saw its operation in the state array as "done" so it returned
             // and entered back again with a new operation, drew a new state number and wrote it into the state array.
             // Thread C ("us") entered, drew "our" phase number, saw the unfinished full/empty helping,
@@ -2297,10 +2297,10 @@ Help finish a full/empty outcome:
 The full (on Enqueue) or empty (on Dequeue) outcome is detected from the actual contents of the low part of the element
 in the "good to linearize" state of the writer position or the reader position.
 The outcome is then communicated to the element (low part) CAS step via the local isNowFullOrEmpty boolean.
-If that CAS succeeds, then the full/empty result is linearized into the element (lowFullEmpty flag).
+If that CAS succeeds, then the full/empty result is linearized into the element (lowFullOrEmpty flag).
 (Details: the lowTid and lowPhase are set, lowEnqueue stays (fortunately) the same, lowRound + lowDirty unchanged).
 The full/empty helping code then transfers the full/empty information to the state array
-and then sets the lowFullEmptyFinished flag in the element, thus finishing the helping.
+and then sets the lowFullOrEmptyFinished flag in the element, thus finishing the helping.
 As with the regular Enqueues/Dequeues, other threads will help finish this full/empty handling
 if they see it unfinished (and here as well each step (CAS) can be possibly done by a different thread).
 
