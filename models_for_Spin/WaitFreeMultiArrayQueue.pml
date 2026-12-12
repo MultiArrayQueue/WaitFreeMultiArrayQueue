@@ -118,7 +118,7 @@ typedef element {
     // 6 bit divertToRix + 1 bit + 57 bit round + 64 bit value = 128 bit (to be CASed with CMPXCHG16B)
     short highValue = 0;  // the actual payload
     short highRound = 0;  // round number to prevent the ABA problem
-    bool  highDirty = false;  // // false: element part is in fresh state (after the ring allocation), true: written at least once
+    bool  highDirty = false;  // false: in fresh state (after the ring allocation), true: written at least once
     byte  highDivertToRix = 0;  // to which ring to divert after this element (0 == do not divert)
     // low 128 bits
     // 6 bit tid + 1 bit + 57 bit round + 1 bit unused + 3 bits + 60 bit phase = 128 bit (to be CASed with CMPXCHG16B)
@@ -127,7 +127,7 @@ typedef element {
     bool  lowFullOrEmpty = false;  // last result == full/empty
     bool  lowFullOrEmptyFinished = false;  // last result == full/empty has been helped to finish
     short lowRound = 0;  // round number to prevent the ABA problem
-    bool  lowDirty = false;  // // false: element part is in fresh state (after the ring allocation), true: written at least once
+    bool  lowDirty = false;  // false: in fresh state (after the ring allocation), true: written at least once
     byte  lowTid = 0;  // thread index (index into the state array)
 }
 
@@ -280,7 +280,7 @@ write_own_state :
         assert(false == state[ownTid].pending);
         assert(false == state[ownTid].inProgress);
 
-        // record the new operation into the state array
+        // publish the new operation in the state array
         // (this must be written atomically, i.e. this is a case for yet another CMPXCHG16B that should also
         // validate the above asserts on inProgress + pending (thus making sure that the TID is not shared
         // by two (or more) threads that would enter the Queue concurrently))
@@ -454,7 +454,7 @@ enqueue_read_element_low :
             }
             fi
         }
-        // (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) is good for going forward
+        // (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) is good for going forward (not in transient state (assert below))
         :: else;
         fi
 
@@ -528,7 +528,7 @@ enqueue_read_element_low :
                 printf("TID %d helpLinearizeTid %d (enqueue) going to help finish a Dequeue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
 
                 // As the Dequeue finish helping does not need the "opposite" position, the reading order writer -> reader
-                // causes no harm and so no re-reading of the reader is needed.
+                // causes no harm and so no re-reading of the reader position is needed.
 
                 goto help_finish_re_read_state;  // help finish + re-reading from state is needed
             }
@@ -582,7 +582,7 @@ enqueue_read_element_low :
                     effectiveRound = oppositeRound;
 
                     // And: as the Dequeue finish helping does not need the "opposite" position, the reading order writer -> reader
-                    // causes no harm and so no re-reading of the reader is needed.
+                    // causes no harm and so no re-reading of the reader position is needed.
 
                     goto help_finish_re_read_state;  // help finish + re-reading from state is needed
                 }
@@ -686,7 +686,7 @@ dequeue_read_element_low :
             }
             fi
         }
-        // (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) is good for going forward
+        // (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) is good for going forward (not in transient state (assert below))
         :: else;
         fi
 
@@ -738,7 +738,7 @@ dequeue_read_element_low :
                 // (which needs the positions to have been read in the opposite order): do an extra step of re-reading the reader position.
                 // We might also have (above) aligned the effective position (i.e. jumped the round forward),
                 // and if we are now switching to help finish an Enqueue, i.e. the effective position now becomes the writer position,
-                // then that situation also requires re-reading the reader position.
+                // then that situation also requires re-reading of the reader position.
 
                 needReReadReader = true;
 
@@ -881,7 +881,7 @@ re_check_state_pending :
             // This means that the operation has in between been linearized and helped up to the state array CAS,
             // so we must not linearize it again. We do not know if the operation was linearized at our effective position
             // or elsewhere. To help finish the old value at the element does not make sense either, because it was read
-            // in the stationary state (i.e. all helping finished). So it only makes sense to start again
+            // in the stationary state (i.e. all helping finished). So it only makes sense to continue the loop of linearization helping
             // (+ the state for helpLinearizeTid has been read just above (the full 16 bytes),
             // so no need to read it again: go to test_helpee_state).
 
@@ -995,6 +995,7 @@ cas_element_low :
             elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
 
             // Asserts study to understand "who could have caused the linearization CAS to fail"
+            // (to understand how much "ahead of us" the actual linearization could have been "at least")
             if
             :: (elementLowFullOrEmpty) ->  // a full/empty linearization by somebody else
             {
@@ -1057,13 +1058,13 @@ cas_element_low :
                 }
                 fi
             }
-            // the operation linearized by somebody else was full/empty (and the full/empty helping is already finished)
+            // the operation linearized by somebody else was full/empty (and the full/empty helping is now already finished)
             :: (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) ->
             {
                 // assert that the state array is not pending anymore or contains already a new operation
                 assert((false == state[elementLowTid].pending) || (elementLowPhase < state[elementLowTid].phase));
 
-                goto read_helpee_state;  // no more helping makes sense, start again
+                goto read_helpee_state;  // no more helping makes sense, continue the loop of linearization helping
             }
             :: else;
             fi
@@ -1186,7 +1187,7 @@ help_finish_read_element_high :
         :: (elementLowPhase != statePhase) ->
         {
             // If the state record contains already a new operation, then the only helping that might succeed
-            // is going forward with the writer/reader position and trying to CAS it.
+            // is helping to finish an eventual Queue extension and then going forward with the writer/reader position.
             //
             // For this, it is important that we "know" the correct elementHighDivertToRix.
             // Let's distinguish two possibilities:
@@ -1212,7 +1213,7 @@ help_finish_read_element_high :
         :: (false == statePending) ->
         {
             // If the pending flag in the state array is already switched off, then the only helping that might succeed
-            // is going forward with the writer/reader position and trying to CAS it.
+            // is helping to finish an eventual Queue extension and then going forward with the writer/reader position.
             //
             // Regarding the correct elementHighDivertToRix a similar argumentation as above applies.
 
@@ -1291,7 +1292,7 @@ help_finish_re_read_reader :
     //
     // The inclusion of this step is controlled by the flag needReReadReader.
     // By setting this flag, the upstream code says that the positions have not been read in the order writer -> reader
-    // and that the situation needs be rectified by re-reading the reader position "now".
+    // and that the situation needs be rectified by re-reading of the reader position "now".
     // The order writer -> reader is necessary in downstream code for helping to finish an Enqueue
     // (more specifically: in checking whether to add a new diversion on the element).
 
@@ -1646,7 +1647,10 @@ help_finish_extension :
         {
             goto help_finish_cas_effective_position;
         }
-        :: else;
+        :: else ->  // assert and go ahead
+        {
+            assert(true == elementLowEnqueue);  // only Enqueues should help extend the Queue
+        }
         fi
     }
 
@@ -2056,6 +2060,10 @@ help_full_empty_cas_element_low :
         :: else ->
         {
             printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: element (low) CAS failed in rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
+
+            // do not load the actual memory values into the elementLow* variables here, because:
+            //   (1) there is no processing below that would need them and
+            //   (2) we actually need the original values for the asserts below
         }
         fi
 
