@@ -57,13 +57,13 @@ hidden byte thread_0_ops[2] = { 1, 0 }
 
 hidden byte thread_1_ops[2] = { 1, 0 }
 
-#define THREAD_2_OPS_COUNT 1
+#define THREAD_2_OPS_COUNT 7
 
-hidden byte thread_2_ops[2] = { 0, 1 }
+hidden byte thread_2_ops[7] = { 1, 1, 0, 0, 1, 1, 1 }  // Full / coarse-grained thread !
 
 // for asserts (count the Enqueue/Dequeue operations in thread_0/1/2_ops)
-#define ENQUEUES 1
-#define DEQUEUES 1
+#define ENQUEUES (1+0+5)
+#define DEQUEUES (0+0+2)
 
 hidden short linearizationOrder[PREFILL_STEPS + ENQUEUES];  // for validation of FIFO order
 
@@ -216,6 +216,8 @@ proctype thread(byte ownTid; bool onlyOneSingleEnqueue; bool onlyOneSingleDequeu
     short cycles;
 
 get_own_phase :  // run the defined thread operations (Enqueues/Dequeues) one after the other
+
+    /*TLWACCH*/
 
     atomic
     {
@@ -2109,11 +2111,1411 @@ thread_end :
 }
 
 /*********************************************
+ Full / coarse-grained thread
+
+ A thread (TID) that executes its defined operations fully (i.e. atomically), or with only a few TLWACCHes (to be implanted where needed)
+
+ The idea is that the regular threads contain so many TLWACCHes that verifications become non-feasible very quickly.
+ Combining the regular threads with full / coarse-grained threads allows for verification of a broader spectrum of situations.
+ E.g., the regular (fine-grained) threads can be verified under a scenario where the full / coarse-grained threads
+ roll the Queue over to the next round (which would be hardly attainable with the fine-grained threads alone).
+
+ The full / coarse-grained thread uses the same program code as the regular thread except for not helping other threads to linearize
+ (but it helps other thread's operations to finish, of course (because unfinished operations would block it)).
+ The code differences are commented. Other comments are not duplicated.
+
+ *********************************************/
+proctype thread_FULL(byte ownTid; bool onlyOneSingleEnqueue; bool onlyOneSingleDequeue)
+{
+    short threadOpsCount;
+    short threadOpsIndex = 0;
+
+    bool  ownEnqueue;
+    short ownPhase;
+
+    byte  helpLinearizeTid;
+
+    short stateValue;
+    short statePhase;
+    bool  stateEnqueue;
+    bool  stateFullOrEmpty;
+    bool  statePending;
+    bool  stateInProgress;
+
+    short origEffectiveRound;
+    byte  origEffectiveRix;
+    short origEffectiveIx;
+    short effectiveRound;
+    byte  effectiveRix;
+    short effectiveIx;
+    short oppositeRound;
+    byte  oppositeRix;
+    short oppositeIx;
+
+    short elementHighValue;
+    short elementHighRound;
+    bool  elementHighDirty;
+    byte  elementHighDivertToRix;
+    short elementLowPhase;
+    bool  elementLowEnqueue;
+    bool  elementLowFullOrEmpty;
+    bool  elementLowFullOrEmptyFinished;
+    short elementLowRound;
+    bool  elementLowDirty;
+    byte  elementLowTid;
+
+    bool isNowFullOrEmpty;
+    bool needReReadReader;
+    bool sawElementLowTidAlive;
+    byte divertToRixNew;
+    bool enqueueEffectiveSkip;
+    bool dequeueEffectiveSkip;
+    bool elementCasAssert;
+    short cycles;
+
+get_own_phase_FULL :
+
+    /*TLWACCH*/
+
+    atomic
+    {
+        if
+        :: (onlyOneSingleEnqueue) -> threadOpsCount = 1;
+        :: (onlyOneSingleDequeue) -> threadOpsCount = 1;
+        :: else ->
+        {
+            if
+            :: (0 == ownTid) -> threadOpsCount = THREAD_0_OPS_COUNT;
+            :: (1 == ownTid) -> threadOpsCount = THREAD_1_OPS_COUNT;
+            :: (2 == ownTid) -> threadOpsCount = THREAD_2_OPS_COUNT;
+            :: else -> assert(false);
+            fi
+        }
+        fi
+
+        if
+        :: (threadOpsCount == threadOpsIndex) -> goto thread_end_FULL;
+        :: else;
+        fi
+
+        if
+        :: (onlyOneSingleEnqueue) -> ownEnqueue = true;
+        :: (onlyOneSingleDequeue) -> ownEnqueue = false;
+        :: else ->
+        {
+            if
+            :: (0 == ownTid) -> ownEnqueue = (1 == thread_0_ops[threadOpsIndex]);
+            :: (1 == ownTid) -> ownEnqueue = (1 == thread_1_ops[threadOpsIndex]);
+            :: (2 == ownTid) -> ownEnqueue = (1 == thread_2_ops[threadOpsIndex]);
+            :: else -> assert(false);
+            fi
+        }
+        fi
+
+        ownPhase = nextPhase;
+        nextPhase ++;
+        printf("TID %d phase taken: %d\n", ownTid, ownPhase);
+
+write_own_state_FULL :
+
+        enqueueEffectiveSkip = false;
+        dequeueEffectiveSkip = false;
+        cycles = 0;
+
+        if
+        :: (ownEnqueue) -> printf("TID %d (enqueue, phase: %d) starts\n", ownTid, ownPhase);
+        :: else         -> printf("TID %d (dequeue, phase: %d) starts\n", ownTid, ownPhase);
+        fi
+
+        assert(false == state[ownTid].pending);
+        assert(false == state[ownTid].inProgress);
+
+        state[ownTid].value       = ownPhase;
+        state[ownTid].phase       = ownPhase;
+        state[ownTid].enqueue     = ownEnqueue;
+        state[ownTid].fullOrEmpty = false;
+        state[ownTid].pending     = true;
+        state[ownTid].inProgress  = true;
+
+        helpLinearizeTid = ownTid;  // difference: do not help other threads to linearize
+
+read_helpee_state_FULL :
+
+        stateValue       = state[helpLinearizeTid].value;
+        statePhase       = state[helpLinearizeTid].phase;
+        stateEnqueue     = state[helpLinearizeTid].enqueue;
+        stateFullOrEmpty = state[helpLinearizeTid].fullOrEmpty;
+        statePending     = state[helpLinearizeTid].pending;
+        stateInProgress  = state[helpLinearizeTid].inProgress;
+
+        printf("TID %d helpLinearizeTid %d read state\n", ownTid, helpLinearizeTid);
+
+test_helpee_state_FULL :
+
+        printf("TID %d test helpLinearizeTid %d phase %d\n", ownTid, helpLinearizeTid, statePhase);
+
+        if
+        :: (statePending && (statePhase <= ownPhase)) ->
+        {
+            if
+            :: (stateEnqueue) ->
+            {
+                if
+                :: (false == enqueueEffectiveSkip) -> goto enqueue_read_writer_FULL;
+                :: else -> goto enqueue_read_reader_FULL;
+                fi
+            }
+            :: else ->
+            {
+                if
+                :: (false == dequeueEffectiveSkip) -> goto dequeue_read_reader_FULL;
+                :: else -> goto dequeue_read_writer_FULL;
+                fi
+            }
+            fi
+        }
+        :: else ->
+        {
+            if
+            :: (ownTid != helpLinearizeTid) ->
+            {
+                assert(false);  // difference: do not help other threads to linearize
+            }
+            :: else ->
+            {
+                if
+                :: (ownEnqueue && state[ownTid].fullOrEmpty) -> printf("TID %d (enqueue) finished: full\n", ownTid);
+                :: (ownEnqueue && (false == state[ownTid].fullOrEmpty)) -> printf("TID %d (enqueue) finished: value %d\n", ownTid, state[ownTid].value);
+                :: ((false == ownEnqueue) && state[ownTid].fullOrEmpty) -> printf("TID %d (dequeue) finished: empty\n", ownTid);
+                :: ((false == ownEnqueue) && (false == state[ownTid].fullOrEmpty)) -> printf("TID %d (dequeue) finished: value %d\n", ownTid, state[ownTid].value);
+                fi
+
+                assert(false == state[ownTid].pending);
+                assert(true == state[ownTid].inProgress);
+
+                state[ownTid].inProgress = false;
+
+                threadOpsIndex ++;
+
+                goto get_own_phase_FULL;
+            }
+            fi
+        }
+        fi
+        assert(false);
+
+enqueue_read_writer_FULL :
+
+        origEffectiveRound = writerPositionRound;
+        origEffectiveRix   = writerPositionRix;
+        origEffectiveIx    = writerPositionIx;
+        printf("TID %d helpLinearizeTid %d (enqueue) has read writerPosition (%d,%d,%d)\n", ownTid, helpLinearizeTid, origEffectiveRound, origEffectiveRix, origEffectiveIx);
+        effectiveRound = origEffectiveRound;
+        effectiveRix   = origEffectiveRix;
+        effectiveIx    = origEffectiveIx;
+
+        assert(effectiveIx < (FIRST_ARRAY_SIZE << effectiveRix));
+
+enqueue_read_reader_FULL :
+
+        oppositeRound = readerPositionRound;
+        oppositeRix   = readerPositionRix;
+        oppositeIx    = readerPositionIx;
+        printf("TID %d helpLinearizeTid %d (enqueue) has read readerPosition (%d,%d,%d)\n", ownTid, helpLinearizeTid, oppositeRound, oppositeRix, oppositeIx);
+
+        assert(oppositeIx < (FIRST_ARRAY_SIZE << oppositeRix));
+        assert(effectiveRound <= (1 + oppositeRound));
+
+enqueue_read_element_low_FULL :
+
+        isNowFullOrEmpty = false;
+        needReReadReader = false;
+        sawElementLowTidAlive = false;
+        divertToRixNew = 0;
+        enqueueEffectiveSkip = false;
+        dequeueEffectiveSkip = false;
+        elementCasAssert = true;
+
+        cycles ++; assert(cycles <= 8);
+
+        assert(effectiveIx < ringsAllocMemory[effectiveRix]);
+
+        elementLowPhase               = rings[effectiveRix].elements[effectiveIx].lowPhase;
+        elementLowEnqueue             = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
+        elementLowFullOrEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty;
+        elementLowFullOrEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished;
+        elementLowRound               = rings[effectiveRix].elements[effectiveIx].lowRound;
+        elementLowDirty               = rings[effectiveRix].elements[effectiveIx].lowDirty;
+        elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
+
+        assert((effectiveRound <= (1 + elementLowRound)) || (false == elementLowDirty));
+
+        if
+        :: (elementLowFullOrEmpty && (false == elementLowFullOrEmptyFinished)) ->
+        {
+            if
+            :: (statePhase != elementLowPhase) ->
+            {
+                printf("TID %d helpLinearizeTid %d (enqueue) going to help a different operation (tid %d phase %d) finish full/empty\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+                goto help_full_empty_re_read_state_FULL;
+            }
+            :: else ->
+            {
+                printf("TID %d helpLinearizeTid %d (enqueue) going to help the operation finish full/empty\n", ownTid, helpLinearizeTid);
+                goto help_full_empty_cas_state_FULL;
+            }
+            fi
+        }
+        :: else;
+        fi
+
+        if
+        :: ((effectiveRound != (1 + elementLowRound)) && elementLowDirty) ->
+        {
+            printf("TID %d helpLinearizeTid %d (enqueue) transient/lagging state in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+
+            if
+            :: ((effectiveRound == writerPositionRound) && (effectiveRix == writerPositionRix) && (effectiveIx == writerPositionIx)) ->
+            {
+                assert(false == elementLowFullOrEmpty);
+                assert((effectiveRound != (1 + readerPositionRound)) || (effectiveRix != readerPositionRix) || (effectiveIx != readerPositionIx));
+            }
+            :: else;
+            fi
+
+            if
+            :: (effectiveRound != elementLowRound) ->
+            {
+                printf("TID %d helpLinearizeTid %d aligning effective position round to %d\n", ownTid, helpLinearizeTid, elementLowRound);
+                origEffectiveRound = elementLowRound;
+                effectiveRound = elementLowRound;
+
+                if
+                :: (elementLowEnqueue) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) needs re-reading of the reader position\n", ownTid, helpLinearizeTid);
+                    needReReadReader = true;
+                }
+                :: else;
+                fi
+            }
+            :: else;
+            fi
+
+            if
+            :: (elementLowEnqueue) ->
+            {
+                if
+                :: (statePhase != elementLowPhase) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) going to help finish a different Enqueue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+                    goto help_finish_re_read_state_FULL;
+                }
+                :: else ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) going to help finish the operation\n", ownTid, helpLinearizeTid);
+                    goto help_finish_read_element_high_FULL;
+                }
+                fi
+            }
+            :: else ->
+            {
+                printf("TID %d helpLinearizeTid %d (enqueue) going to help finish a Dequeue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+
+                goto help_finish_re_read_state_FULL;
+            }
+            fi
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d (enqueue) stationary state in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+            if
+            :: (elementLowDirty && elementLowEnqueue) ->
+            {
+                assert(0 != ringsAllocMemory[CNT_ALLOWED_EXTENSIONS]);
+                assert(effectiveRound == (1 + elementLowRound));
+
+                assert(MAXIMUM_CAPACITY == (cntEnqueued - cntDequeued));
+
+                printf("TID %d helpLinearizeTid %d (enqueue) going to linearize full/empty\n", ownTid, helpLinearizeTid);
+                isNowFullOrEmpty = true;
+                goto re_check_state_pending_FULL;
+            }
+            :: (elementLowDirty && (false == elementLowEnqueue)) ->
+            {
+                if
+                :: ((effectiveRound == (1 + oppositeRound)) && (effectiveRix == oppositeRix) && (effectiveIx == oppositeIx)) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) going to first help finish Dequeue (tid %d phase %d) to its stationary state\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+
+                    assert(0 != ringsAllocMemory[CNT_ALLOWED_EXTENSIONS]);
+
+                    origEffectiveRound = oppositeRound;
+                    effectiveRound = oppositeRound;
+
+                    goto help_finish_re_read_state_FULL;
+                }
+                :: else ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) going to linearize the operation\n", ownTid, helpLinearizeTid);
+                    goto re_check_state_pending_FULL;
+                }
+                fi
+            }
+            :: else ->
+            {
+                printf("TID %d helpLinearizeTid %d (enqueue) going to linearize the operation (element is clean)\n", ownTid, helpLinearizeTid);
+                goto re_check_state_pending_FULL;
+            }
+            fi
+        }
+        fi
+        assert(false);
+
+dequeue_read_reader_FULL :
+
+        origEffectiveRound = readerPositionRound;
+        origEffectiveRix   = readerPositionRix;
+        origEffectiveIx    = readerPositionIx;
+        printf("TID %d helpLinearizeTid %d (dequeue) has read readerPosition (%d,%d,%d)\n", ownTid, helpLinearizeTid, origEffectiveRound, origEffectiveRix, origEffectiveIx);
+        effectiveRound = origEffectiveRound;
+        effectiveRix   = origEffectiveRix;
+        effectiveIx    = origEffectiveIx;
+
+        assert(effectiveIx < (FIRST_ARRAY_SIZE << effectiveRix));
+
+dequeue_read_writer_FULL :
+
+        oppositeRound = writerPositionRound;
+        oppositeRix   = writerPositionRix;
+        oppositeIx    = writerPositionIx;
+        printf("TID %d helpLinearizeTid %d (dequeue) has read writerPosition (%d,%d,%d)\n", ownTid, helpLinearizeTid, oppositeRound, oppositeRix, oppositeIx);
+
+        assert(oppositeIx < (FIRST_ARRAY_SIZE << oppositeRix));
+        assert(effectiveRound <= oppositeRound);
+
+dequeue_read_element_low_FULL :
+
+        isNowFullOrEmpty = false;
+        needReReadReader = false;
+        sawElementLowTidAlive = false;
+        divertToRixNew = 0;
+        enqueueEffectiveSkip = false;
+        dequeueEffectiveSkip = false;
+        elementCasAssert = true;
+
+        cycles ++; assert(cycles <= 8);
+
+        assert(effectiveIx < ringsAllocMemory[effectiveRix]);
+
+        elementLowPhase               = rings[effectiveRix].elements[effectiveIx].lowPhase;
+        elementLowEnqueue             = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
+        elementLowFullOrEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty;
+        elementLowFullOrEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished;
+        elementLowRound               = rings[effectiveRix].elements[effectiveIx].lowRound;
+        elementLowDirty               = rings[effectiveRix].elements[effectiveIx].lowDirty;
+        elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
+
+        assert((effectiveRound <= (1 + elementLowRound)) || (false == elementLowDirty));
+
+        if
+        :: (elementLowFullOrEmpty && (false == elementLowFullOrEmptyFinished)) ->
+        {
+            if
+            :: (statePhase != elementLowPhase) ->
+            {
+                printf("TID %d helpLinearizeTid %d (dequeue) going to help a different operation (tid %d phase %d) finish full/empty\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+                goto help_full_empty_re_read_state_FULL;
+            }
+            :: else ->
+            {
+                printf("TID %d helpLinearizeTid %d (dequeue) going to help the operation finish full/empty\n", ownTid, helpLinearizeTid);
+                goto help_full_empty_cas_state_FULL;
+            }
+            fi
+        }
+        :: else;
+        fi
+
+        if
+        :: (((effectiveRound != elementLowRound) || (false == elementLowEnqueue)) && (effectiveRound != (1 + elementLowRound)) && elementLowDirty) ->
+        {
+            printf("TID %d helpLinearizeTid %d (dequeue) transient/lagging state in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+
+            if
+            :: ((effectiveRound == readerPositionRound) && (effectiveRix == readerPositionRix) && (effectiveIx == readerPositionIx)) ->
+            {
+                assert(false == elementLowFullOrEmpty);
+                assert((effectiveRound != writerPositionRound) || (effectiveRix != writerPositionRix) || (effectiveIx != writerPositionIx));
+            }
+            :: else;
+            fi
+
+            if
+            :: (effectiveRound != elementLowRound) ->
+            {
+                printf("TID %d helpLinearizeTid %d aligning effective position round to %d\n", ownTid, helpLinearizeTid, elementLowRound);
+                origEffectiveRound = elementLowRound;
+                effectiveRound = elementLowRound;
+            }
+            :: else;
+            fi
+
+            if
+            :: (elementLowEnqueue) ->
+            {
+                printf("TID %d helpLinearizeTid %d (dequeue) going to help finish an Enqueue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+
+                needReReadReader = true;
+
+                goto help_finish_re_read_state_FULL;
+            }
+            :: else ->
+            {
+                if
+                :: (statePhase != elementLowPhase) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (dequeue) going to help finish a different Dequeue operation (tid %d phase %d)\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+                    goto help_finish_re_read_state_FULL;
+                }
+                :: else ->
+                {
+                    printf("TID %d helpLinearizeTid %d (dequeue) going to help finish the operation\n", ownTid, helpLinearizeTid);
+                    goto help_finish_read_element_high_FULL;
+                }
+                fi
+            }
+            fi
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d (dequeue) stationary state in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+            if
+            :: (elementLowDirty && elementLowEnqueue) ->
+            {
+                if
+                :: ((effectiveRound == oppositeRound) && (effectiveRix == oppositeRix) && (effectiveIx == oppositeIx)) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (dequeue) going to first help finish Enqueue (tid %d phase %d) to its stationary state\n", ownTid, helpLinearizeTid, elementLowTid, elementLowPhase);
+
+                    needReReadReader = true;
+
+                    goto help_finish_re_read_state_FULL;
+                }
+                :: else ->
+                {
+                    printf("TID %d helpLinearizeTid %d (dequeue) going to linearize the operation\n", ownTid, helpLinearizeTid);
+                    goto re_check_state_pending_FULL;
+                }
+                fi
+            }
+            :: (elementLowDirty && (false == elementLowEnqueue)) ->
+            {
+                assert(effectiveRound == (1 + elementLowRound));
+
+                assert(cntEnqueued == cntDequeued);
+
+                printf("TID %d helpLinearizeTid %d (dequeue) going to linearize full/empty\n", ownTid, helpLinearizeTid);
+                isNowFullOrEmpty = true;
+                goto re_check_state_pending_FULL;
+            }
+            :: else ->
+            {
+                assert(cntEnqueued == cntDequeued);
+
+                printf("TID %d helpLinearizeTid %d (dequeue) going to linearize full/empty (element is clean)\n", ownTid, helpLinearizeTid);
+                isNowFullOrEmpty = true;
+                goto re_check_state_pending_FULL;
+            }
+            fi
+        }
+        fi
+        assert(false);
+
+re_check_state_pending_FULL :
+
+        assert(false == stateFullOrEmpty);
+        assert(true == statePending);
+        assert(true == stateInProgress);
+
+        if
+        :: ((stateValue       == state[helpLinearizeTid].value)
+         && (statePhase       == state[helpLinearizeTid].phase)
+         && (stateEnqueue     == state[helpLinearizeTid].enqueue)
+         && (stateFullOrEmpty == state[helpLinearizeTid].fullOrEmpty)
+         && (statePending     == state[helpLinearizeTid].pending)
+         && (stateInProgress  == state[helpLinearizeTid].inProgress)) ->
+        {
+            printf("TID %d helpLinearizeTid %d state re-check OK\n", ownTid, helpLinearizeTid);
+            goto cas_element_low_FULL;
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d state re-check NOK\n", ownTid, helpLinearizeTid);
+
+            assert((false == state[helpLinearizeTid].pending) || (statePhase < state[helpLinearizeTid].phase));
+
+            stateValue       = state[helpLinearizeTid].value;
+            statePhase       = state[helpLinearizeTid].phase;
+            stateEnqueue     = state[helpLinearizeTid].enqueue;
+            stateFullOrEmpty = state[helpLinearizeTid].fullOrEmpty;
+            statePending     = state[helpLinearizeTid].pending;
+            stateInProgress  = state[helpLinearizeTid].inProgress;
+
+            goto test_helpee_state_FULL;
+        }
+        fi
+
+cas_element_low_FULL :
+
+        if
+        :: ((elementLowPhase               == rings[effectiveRix].elements[effectiveIx].lowPhase)
+         && (elementLowEnqueue             == rings[effectiveRix].elements[effectiveIx].lowEnqueue)
+         && (elementLowFullOrEmpty         == rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty)
+         && (elementLowFullOrEmptyFinished == rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished)
+         && (elementLowRound               == rings[effectiveRix].elements[effectiveIx].lowRound)
+         && (elementLowDirty               == rings[effectiveRix].elements[effectiveIx].lowDirty)
+         && (elementLowTid                 == rings[effectiveRix].elements[effectiveIx].lowTid)) ->
+        {
+            sawElementLowTidAlive = true;
+
+            if
+            :: (isNowFullOrEmpty) ->
+            {
+                assert(stateEnqueue == rings[effectiveRix].elements[effectiveIx].lowEnqueue);
+                assert((effectiveRound == (1 + elementLowRound)) || (false == elementLowDirty));
+            }
+            :: else;
+            fi
+
+            rings[effectiveRix].elements[effectiveIx].lowPhase               = statePhase;
+            rings[effectiveRix].elements[effectiveIx].lowEnqueue             = stateEnqueue;
+            rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty         = isNowFullOrEmpty;
+            rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished = false;
+            rings[effectiveRix].elements[effectiveIx].lowRound               = (isNowFullOrEmpty -> elementLowRound : effectiveRound);
+            rings[effectiveRix].elements[effectiveIx].lowDirty               = (isNowFullOrEmpty -> elementLowDirty : true);
+            rings[effectiveRix].elements[effectiveIx].lowTid                 = helpLinearizeTid;
+
+            elementLowPhase               = statePhase;
+            elementLowEnqueue             = stateEnqueue;
+            elementLowFullOrEmpty         = isNowFullOrEmpty;
+            elementLowFullOrEmptyFinished = false;
+            elementLowRound               = (isNowFullOrEmpty -> elementLowRound : effectiveRound);
+            elementLowDirty               = (isNowFullOrEmpty -> elementLowDirty : true);
+            elementLowTid                 = helpLinearizeTid;
+
+            if
+            :: (stateEnqueue) ->
+            {
+                if
+                :: (isNowFullOrEmpty) ->
+                {
+                    cntEnqueueFull ++;
+                    printf("TID %d helpLinearizeTid %d linearized Enqueue with isNowFullOrEmpty in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+                    assert(MAXIMUM_CAPACITY == (cntEnqueued - cntDequeued));
+                }
+                :: else ->
+                {
+                    linearizationOrder[cntEnqueued] = stateValue;
+                    cntEnqueued ++;
+                    printf("TID %d helpLinearizeTid %d linearized Enqueue with value %d in rings[%d][%d]\n", ownTid, helpLinearizeTid, stateValue, effectiveRix, effectiveIx);
+                }
+                fi
+            }
+            :: else ->
+            {
+                if
+                :: (isNowFullOrEmpty) ->
+                {
+                    cntDequeueEmpty ++;
+                    printf("TID %d helpLinearizeTid %d linearized Dequeue with isNowFullOrEmpty in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+                    assert(cntEnqueued == cntDequeued);
+                }
+                :: else ->
+                {
+                    assert(linearizationOrder[cntDequeued] == rings[effectiveRix].elements[effectiveIx].highValue);
+                    cntDequeued ++;
+                    printf("TID %d helpLinearizeTid %d linearized Dequeue with value %d in rings[%d][%d]\n", ownTid, helpLinearizeTid, rings[effectiveRix].elements[effectiveIx].highValue, effectiveRix, effectiveIx);
+                }
+                fi
+            }
+            fi
+
+            if
+            :: (isNowFullOrEmpty) -> goto help_full_empty_cas_state_FULL;
+            :: else -> goto help_finish_read_element_high_FULL;
+            fi
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d linearization failed in rings[%d][%d]\n", ownTid, helpLinearizeTid, effectiveRix, effectiveIx);
+
+            elementLowPhase               = rings[effectiveRix].elements[effectiveIx].lowPhase;
+            elementLowEnqueue             = rings[effectiveRix].elements[effectiveIx].lowEnqueue;
+            elementLowFullOrEmpty         = rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty;
+            elementLowFullOrEmptyFinished = rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished;
+            elementLowRound               = rings[effectiveRix].elements[effectiveIx].lowRound;
+            elementLowDirty               = rings[effectiveRix].elements[effectiveIx].lowDirty;
+            elementLowTid                 = rings[effectiveRix].elements[effectiveIx].lowTid;
+
+            if
+            :: (elementLowFullOrEmpty) ->
+            {
+                if
+                :: (elementLowEnqueue) ->
+                {
+                    assert((effectiveRound <= (1 + elementLowRound)) && elementLowDirty);
+                }
+                :: else ->
+                {
+                    assert((effectiveRound <= (1 + elementLowRound)) || (false == elementLowDirty));
+                }
+                fi
+            }
+            :: else ->
+            {
+                if
+                :: (stateEnqueue && isNowFullOrEmpty) ->
+                {
+                    assert((effectiveRound <= (1 + elementLowRound)) && elementLowDirty);
+                }
+                :: ((false == stateEnqueue) && isNowFullOrEmpty) ->
+                {
+                    assert((effectiveRound <= elementLowRound) && elementLowDirty);
+                }
+                :: else ->
+                {
+                    assert((effectiveRound <= elementLowRound) && elementLowDirty);
+                }
+                fi
+            }
+            fi
+
+            if
+            :: (elementLowFullOrEmpty && (false == elementLowFullOrEmptyFinished)) ->
+            {
+                if
+                :: (statePhase != elementLowPhase) ->
+                {
+                    goto help_full_empty_re_read_state_FULL;
+                }
+                :: else ->
+                {
+                    goto help_full_empty_cas_state_FULL;
+                }
+                fi
+            }
+            :: (elementLowFullOrEmpty && elementLowFullOrEmptyFinished) ->
+            {
+                assert((false == state[elementLowTid].pending) || (elementLowPhase < state[elementLowTid].phase));
+
+                goto read_helpee_state_FULL;
+            }
+            :: else;
+            fi
+
+            if
+            :: (effectiveRound != elementLowRound) ->
+            {
+                printf("TID %d helpLinearizeTid %d aligning effective position round to %d\n", ownTid, helpLinearizeTid, elementLowRound);
+                origEffectiveRound = elementLowRound;
+                effectiveRound = elementLowRound;
+
+                if
+                :: (elementLowEnqueue) ->
+                {
+                    printf("TID %d helpLinearizeTid %d (enqueue) needs re-reading of the reader position\n", ownTid, helpLinearizeTid);
+                    needReReadReader = true;
+                }
+                :: else;
+                fi
+            }
+            :: else;
+            fi
+
+            if
+            :: ((false == stateEnqueue) && (elementLowEnqueue)) ->
+            {
+                printf("TID %d helpLinearizeTid %d switching to help Enqueue elementLowTid %d\n", ownTid, helpLinearizeTid, elementLowTid);
+
+                needReReadReader = true;
+            }
+            :: ((stateEnqueue) && (false == elementLowEnqueue)) ->
+            {
+                printf("TID %d helpLinearizeTid %d switching to help Dequeue elementLowTid %d\n", ownTid, helpLinearizeTid, elementLowTid);
+            }
+            :: else;
+            fi
+
+            if
+            :: (statePhase != elementLowPhase) ->
+            {
+                goto help_finish_re_read_state_FULL;
+            }
+            :: else ->
+            {
+                goto help_finish_read_element_high_FULL;
+            }
+            fi
+        }
+        fi
+        assert(false);
+
+help_finish_re_read_state_FULL :
+
+        assert(statePhase != elementLowPhase);
+
+        stateValue       = state[elementLowTid].value;
+        statePhase       = state[elementLowTid].phase;
+        stateEnqueue     = state[elementLowTid].enqueue;
+        stateFullOrEmpty = state[elementLowTid].fullOrEmpty;
+        statePending     = state[elementLowTid].pending;
+        stateInProgress  = state[elementLowTid].inProgress;
+
+        printf("TID %d helpLinearizeTid %d elementLowTid %d: re-read state\n", ownTid, helpLinearizeTid, elementLowTid);
+
+        assert(elementLowPhase <= statePhase);
+    }
+
+help_finish_read_element_high_FULL :
+
+    /* TLWACCH deliberately inserted for a specific modeling */
+
+    atomic
+    {
+        elementHighValue       = rings[effectiveRix].elements[effectiveIx].highValue;
+        elementHighRound       = rings[effectiveRix].elements[effectiveIx].highRound;
+        elementHighDirty       = rings[effectiveRix].elements[effectiveIx].highDirty;
+        elementHighDivertToRix = rings[effectiveRix].elements[effectiveIx].highDivertToRix;
+
+        printf("TID %d helpLinearizeTid %d elementLowTid %d has read element (high) rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
+
+        if
+        :: (elementLowPhase != statePhase) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d state record contains already a new operation\n", ownTid, helpLinearizeTid, elementLowTid);
+            goto help_finish_extension_FULL;
+        }
+        :: else;
+        fi
+
+        assert(elementLowEnqueue == stateEnqueue);
+
+        if
+        :: (false == statePending) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d operation not pending anymore\n", ownTid, helpLinearizeTid, elementLowTid);
+            goto help_finish_extension_FULL;
+        }
+        :: else;
+        fi
+
+        if
+        :: (elementLowEnqueue) ->
+        {
+            assert((effectiveRound <= (1 + elementHighRound)) || (false == elementHighDirty));
+
+            if
+            :: ((effectiveRound != (1 + elementHighRound)) && elementHighDirty) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d (enqueue) lagging behind elementHighRound\n", ownTid, helpLinearizeTid, elementLowTid);
+                goto help_finish_cas_state_FULL;
+            }
+            :: else ->
+            {
+                if
+                :: (needReReadReader) -> goto help_finish_re_read_reader_FULL;
+                :: else -> goto help_finish_check_if_new_diversion_FULL;
+                fi
+            }
+            fi
+        }
+        :: else ->
+        {
+            assert(true == elementHighDirty);
+            assert(effectiveRound <= elementHighRound);
+
+            if
+            :: (effectiveRound != elementHighRound) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d (dequeue) lagging behind elementHighRound\n", ownTid, helpLinearizeTid, elementLowTid);
+                assert((false == state[elementLowTid].pending) || (elementLowPhase < state[elementLowTid].phase));
+                goto read_helpee_state_FULL;
+            }
+            :: else ->
+            {
+                goto help_finish_cas_state_FULL;
+            }
+            fi
+        }
+        fi
+        assert(false);
+
+help_finish_re_read_reader_FULL :
+
+        assert(true == elementLowEnqueue);
+
+        oppositeRound = readerPositionRound;
+        oppositeRix   = readerPositionRix;
+        oppositeIx    = readerPositionIx;
+        printf("TID %d helpLinearizeTid %d elementLowTid %d has re-read readerPosition (%d,%d,%d)\n", ownTid, helpLinearizeTid, elementLowTid, oppositeRound, oppositeRix, oppositeIx);
+
+        assert(oppositeIx < (FIRST_ARRAY_SIZE << oppositeRix));
+        assert(effectiveRound <= (1 + oppositeRound));
+
+help_finish_check_if_new_diversion_FULL :
+
+    assert(elementLowEnqueue);
+
+    if
+    :: (0 == elementHighDivertToRix) ->
+    {
+            byte  testNextWriterRix = effectiveRix;
+            short testNextWriterIx  = (1 + effectiveIx);
+
+            do
+            :: ((FIRST_ARRAY_SIZE << testNextWriterRix) == testNextWriterIx) ->
+            {
+                if
+                :: (0 == testNextWriterRix) ->
+                {
+                    testNextWriterRix = 0;
+                    testNextWriterIx  = 0;
+                    printf("TID %d helpLinearizeTid %d elementLowTid %d extend Queue checking implicit return to rings[0][0]\n", ownTid, helpLinearizeTid, elementLowTid);
+                    break;
+                }
+                :: else ->
+                {
+                    byte tmpRix = testNextWriterRix;
+                    testNextWriterRix = diversions[tmpRix - 1].rix;
+                    testNextWriterIx  = (1 + diversions[tmpRix - 1].ix);
+                    printf("TID %d helpLinearizeTid %d elementLowTid %d extend Queue checking real diversion return (%d)\n", ownTid, helpLinearizeTid, elementLowTid, testNextWriterRix);
+                }
+                fi
+            }
+            :: else -> break;
+            od
+
+            do
+            :: (((FIRST_ARRAY_SIZE << testNextWriterRix) != testNextWriterIx)
+             && ((oppositeRix == testNextWriterRix) && (oppositeIx == testNextWriterIx))) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d extend Queue checking have hit the reader (%d)\n", ownTid, helpLinearizeTid, elementLowTid, testNextWriterRix);
+                goto help_finish_check_if_new_diversion_yes_FULL;
+            }
+            :: (((FIRST_ARRAY_SIZE << testNextWriterRix) != testNextWriterIx)
+             && ((oppositeRix != testNextWriterRix) || (oppositeIx != testNextWriterIx))
+             && (0 == rings[testNextWriterRix].elements[testNextWriterIx].highDivertToRix)) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d extend Queue checking risk off (%d)\n", ownTid, helpLinearizeTid, elementLowTid, testNextWriterRix);
+                goto help_finish_cas_element_high_FULL;
+            }
+            :: (((FIRST_ARRAY_SIZE << testNextWriterRix) != testNextWriterIx)
+             && ((oppositeRix != testNextWriterRix) || (oppositeIx != testNextWriterIx))
+             && (0 != rings[testNextWriterRix].elements[testNextWriterIx].highDivertToRix)) ->
+            {
+                testNextWriterRix = rings[testNextWriterRix].elements[testNextWriterIx].highDivertToRix;
+                testNextWriterIx = 0;
+
+                if
+                :: (0 == ringsAllocMemory[testNextWriterRix]) ->
+                {
+                    printf("TID %d helpLinearizeTid %d elementLowTid %d extend Queue checking stopped at not-yet helped divertToRix (%d)\n", ownTid, helpLinearizeTid, elementLowTid, testNextWriterRix);
+                    elementCasAssert = false;
+                    goto help_finish_cas_element_high_FULL;
+                }
+                :: else ->
+                {
+                    printf("TID %d helpLinearizeTid %d elementLowTid %d extend Queue checking continues with divertToRix (%d)\n", ownTid, helpLinearizeTid, elementLowTid, testNextWriterRix);
+                }
+                fi
+            }
+            :: else -> assert(false);
+            od
+    }
+    :: else ->
+    {
+        goto help_finish_cas_element_high_FULL;
+    }
+    fi
+
+help_finish_check_if_new_diversion_yes_FULL :
+
+        assert(0 == divertToRixNew);
+        do
+        :: (0 == ringsAllocMemory[divertToRixNew]) ->
+        {
+            break;
+        }
+        :: ((divertToRixNew == CNT_ALLOWED_EXTENSIONS) && (0 != ringsAllocMemory[divertToRixNew])) ->
+        {
+            divertToRixNew = 0;
+            break;
+        }
+        :: ((divertToRixNew < CNT_ALLOWED_EXTENSIONS) && (0 != ringsAllocMemory[divertToRixNew])) ->
+        {
+            divertToRixNew ++;
+        }
+        :: else -> assert(false);
+        od
+        printf("TID %d helpLinearizeTid %d elementLowTid %d divertToRixNew %d\n", ownTid, helpLinearizeTid, elementLowTid, divertToRixNew);
+
+help_finish_cas_element_high_FULL :
+
+        assert(elementLowEnqueue);
+        assert((effectiveRound == (1 + elementHighRound)) || (false == elementHighDirty));
+        assert((0 == divertToRixNew) || (0 == elementHighDivertToRix));
+
+        if
+        :: ((elementHighValue       == rings[effectiveRix].elements[effectiveIx].highValue)
+         && (elementHighRound       == rings[effectiveRix].elements[effectiveIx].highRound)
+         && (elementHighDirty       == rings[effectiveRix].elements[effectiveIx].highDirty)
+         && (elementHighDivertToRix == rings[effectiveRix].elements[effectiveIx].highDivertToRix)) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d element (high) CAS succeeded in rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
+            assert(elementCasAssert);
+
+            sawElementLowTidAlive = true;
+
+            rings[effectiveRix].elements[effectiveIx].highValue       = stateValue;
+            rings[effectiveRix].elements[effectiveIx].highRound       = effectiveRound;
+            rings[effectiveRix].elements[effectiveIx].highDirty       = true;
+            rings[effectiveRix].elements[effectiveIx].highDivertToRix = (divertToRixNew | elementHighDivertToRix);
+
+            elementHighValue       = stateValue;
+            elementHighRound       = effectiveRound;
+            elementHighDirty       = true;
+            elementHighDivertToRix = (divertToRixNew | elementHighDivertToRix);
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d element (high) CAS failed in rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
+
+            elementHighValue       = rings[effectiveRix].elements[effectiveIx].highValue;
+            elementHighRound       = rings[effectiveRix].elements[effectiveIx].highRound;
+            elementHighDirty       = rings[effectiveRix].elements[effectiveIx].highDirty;
+            elementHighDivertToRix = rings[effectiveRix].elements[effectiveIx].highDivertToRix;
+
+            assert(true == elementHighDirty);
+            assert(effectiveRound <= elementHighRound);
+        }
+        fi
+
+help_finish_cas_state_FULL :
+
+        assert(elementLowPhase == statePhase);
+        assert(elementLowEnqueue == stateEnqueue);
+        assert(false == stateFullOrEmpty);
+        assert(true == statePending);
+        assert(true == stateInProgress);
+
+        if
+        :: (elementLowEnqueue) ->
+        {
+            if
+            :: ((statePhase       == state[elementLowTid].phase)
+             && (stateEnqueue     == state[elementLowTid].enqueue)
+             && (stateFullOrEmpty == state[elementLowTid].fullOrEmpty)
+             && (statePending     == state[elementLowTid].pending)
+             && (stateInProgress  == state[elementLowTid].inProgress)) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d (enqueue): state CAS succeeded\n", ownTid, helpLinearizeTid, elementLowTid);
+
+                assert(stateValue == state[elementLowTid].value);
+
+                sawElementLowTidAlive = true;
+
+                state[elementLowTid].pending = false;
+                statePending = false;
+            }
+            :: else ->
+            {
+                assert((false == state[elementLowTid].pending) || (statePhase < state[elementLowTid].phase));
+
+                printf("TID %d helpLinearizeTid %d elementLowTid %d (enqueue): state CAS failed\n", ownTid, helpLinearizeTid, elementLowTid);
+
+                stateValue       = -2;
+                statePhase       = state[elementLowTid].phase;
+                stateEnqueue     = state[elementLowTid].enqueue;
+                stateFullOrEmpty = state[elementLowTid].fullOrEmpty;
+                statePending     = state[elementLowTid].pending;
+                stateInProgress  = state[elementLowTid].inProgress;
+            }
+            fi
+        }
+        :: else ->
+        {
+            if
+            :: ((stateValue       == state[elementLowTid].value)
+             && (statePhase       == state[elementLowTid].phase)
+             && (stateEnqueue     == state[elementLowTid].enqueue)
+             && (stateFullOrEmpty == state[elementLowTid].fullOrEmpty)
+             && (statePending     == state[elementLowTid].pending)
+             && (stateInProgress  == state[elementLowTid].inProgress)) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d (dequeue): state CAS succeeded\n", ownTid, helpLinearizeTid, elementLowTid);
+
+                assert(linearizationOrder[cntDequeued - 1] == elementHighValue);
+
+                sawElementLowTidAlive = true;
+
+                state[elementLowTid].value = elementHighValue;
+                state[elementLowTid].pending = false;
+
+                stateValue = elementHighValue;
+                statePending = false;
+            }
+            :: else ->
+            {
+                assert((false == state[elementLowTid].pending) || (statePhase < state[elementLowTid].phase));
+
+                printf("TID %d helpLinearizeTid %d elementLowTid %d (dequeue): state CAS failed\n", ownTid, helpLinearizeTid, elementLowTid);
+
+                stateValue       = state[elementLowTid].value;
+                statePhase       = state[elementLowTid].phase;
+                stateEnqueue     = state[elementLowTid].enqueue;
+                stateFullOrEmpty = state[elementLowTid].fullOrEmpty;
+                statePending     = state[elementLowTid].pending;
+                stateInProgress  = state[elementLowTid].inProgress;
+            }
+            fi
+        }
+        fi
+
+help_finish_extension_FULL :
+
+        if
+        :: ((0 == elementHighDivertToRix) || (0 != ringsAllocMemory[elementHighDivertToRix])) ->
+        {
+            goto help_finish_cas_effective_position_FULL;
+        }
+        :: else ->
+        {
+            assert(true == elementLowEnqueue);
+        }
+        fi
+
+help_finish_extension_part_1_FULL :
+
+        if
+        :: ((0 == diversions[elementHighDivertToRix - 1].rix)
+         && (0 == diversions[elementHighDivertToRix - 1].ix)) ->
+        {
+            byte tmpRix;
+            for (tmpRix : 1 .. CNT_ALLOWED_EXTENSIONS)
+            {
+                assert((diversions[tmpRix - 1].rix != effectiveRix)
+                    || (diversions[tmpRix - 1].ix  != effectiveIx)
+                    || ((0 == effectiveRix) && (0 == effectiveIx)));
+            }
+
+            printf("TID %d helpLinearizeTid %d elementLowTid %d filled diversions[%d]\n", ownTid, helpLinearizeTid, elementLowTid, elementHighDivertToRix - 1);
+            diversions[elementHighDivertToRix - 1].rix = effectiveRix;
+            diversions[elementHighDivertToRix - 1].ix  = effectiveIx;
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d failed to fill diversions[%d]\n", ownTid, helpLinearizeTid, elementLowTid, elementHighDivertToRix - 1);
+
+            assert((diversions[elementHighDivertToRix - 1].rix == effectiveRix)
+                && (diversions[elementHighDivertToRix - 1].ix  == effectiveIx));
+        }
+        fi
+
+help_finish_extension_part_2_FULL :
+
+        printf("TID %d helpLinearizeTid %d elementLowTid %d allocated memory for rings[%d]\n", ownTid, helpLinearizeTid, elementLowTid, elementHighDivertToRix);
+
+        if
+        :: (0 == ringsAllocMemory[elementHighDivertToRix]) ->
+        {
+            byte tmpRix;
+            for (tmpRix : 0 .. CNT_ALLOWED_EXTENSIONS)
+            {
+                assert(ringsAllocMemory[tmpRix] != (FIRST_ARRAY_SIZE << elementHighDivertToRix));
+            }
+
+            printf("TID %d helpLinearizeTid %d elementLowTid %d used allocated memory for rings[%d]\n", ownTid, helpLinearizeTid, elementLowTid, elementHighDivertToRix);
+            ringsAllocMemory[elementHighDivertToRix] = (FIRST_ARRAY_SIZE << elementHighDivertToRix);
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d threw away allocated memory for rings[%d]\n", ownTid, helpLinearizeTid, elementLowTid, elementHighDivertToRix);
+
+            assert(ringsAllocMemory[elementHighDivertToRix] == (FIRST_ARRAY_SIZE << elementHighDivertToRix));
+        }
+        fi
+
+help_finish_cas_effective_position_FULL :
+
+        if
+        :: (0 != elementHighDivertToRix) ->
+        {
+            effectiveRix = elementHighDivertToRix;
+            effectiveIx  = 0;
+        }
+        :: else ->
+        {
+            effectiveIx ++;
+
+            do
+            :: ((FIRST_ARRAY_SIZE << effectiveRix) == effectiveIx) ->
+            {
+                if
+                :: (0 == effectiveRix) ->
+                {
+                    effectiveRound ++;
+                    effectiveRix = 0;
+                    effectiveIx  = 0;
+                    break;
+                }
+                :: else ->
+                {
+                    byte tmpRix = effectiveRix;
+                    effectiveRix = diversions[tmpRix - 1].rix;
+                    effectiveIx  = (1 + diversions[tmpRix - 1].ix);
+                }
+                fi
+            }
+            :: else -> break;
+            od
+        }
+        fi
+
+        if
+        :: ((elementLowEnqueue)
+         && ((1 + readerPositionRound) == effectiveRound)
+         && (readerPositionRix == effectiveRix)
+         && (readerPositionIx == effectiveIx)
+         && (0 == ringsAllocMemory[CNT_ALLOWED_EXTENSIONS])
+        ) -> {
+            assert(false);
+        }
+        :: else;
+        fi
+
+        assert(effectiveIx < (FIRST_ARRAY_SIZE << effectiveRix));
+
+        if
+        :: (elementLowEnqueue) ->
+        {
+            if
+            :: ((origEffectiveRound == writerPositionRound)
+             && (origEffectiveRix   == writerPositionRix)
+             && (origEffectiveIx    == writerPositionIx)) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d writerPosition CAS Success (%d,%d,%d)\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRound, effectiveRix, effectiveIx);
+
+                writerPositionRound = effectiveRound;
+                writerPositionRix   = effectiveRix;
+                writerPositionIx    = effectiveIx;
+
+                assert(elementHighDivertToRix == rings[origEffectiveRix].elements[origEffectiveIx].highDivertToRix);
+            }
+            :: else ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d writerPosition CAS failed (%d,%d,%d)\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRound, effectiveRix, effectiveIx);
+
+                effectiveRound = writerPositionRound;
+                effectiveRix   = writerPositionRix;
+                effectiveIx    = writerPositionIx;
+            }
+            fi
+
+            origEffectiveRound = effectiveRound;
+            origEffectiveRix   = effectiveRix;
+            origEffectiveIx    = effectiveIx;
+
+            enqueueEffectiveSkip = true;
+        }
+        :: else ->
+        {
+            if
+            :: ((origEffectiveRound == readerPositionRound)
+             && (origEffectiveRix   == readerPositionRix)
+             && (origEffectiveIx    == readerPositionIx)) ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d readerPosition CAS Success (%d,%d,%d)\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRound, effectiveRix, effectiveIx);
+
+                readerPositionRound = effectiveRound;
+                readerPositionRix   = effectiveRix;
+                readerPositionIx    = effectiveIx;
+
+                assert(elementHighDivertToRix == rings[origEffectiveRix].elements[origEffectiveIx].highDivertToRix);
+            }
+            :: else ->
+            {
+                printf("TID %d helpLinearizeTid %d elementLowTid %d readerPosition CAS failed (%d,%d,%d)\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRound, effectiveRix, effectiveIx);
+
+                effectiveRound = readerPositionRound;
+                effectiveRix   = readerPositionRix;
+                effectiveIx    = readerPositionIx;
+            }
+            fi
+
+            origEffectiveRound = effectiveRound;
+            origEffectiveRix   = effectiveRix;
+            origEffectiveIx    = effectiveIx;
+
+            dequeueEffectiveSkip = true;
+        }
+        fi
+
+        assert((false == state[elementLowTid].pending) || (elementLowPhase < state[elementLowTid].phase));
+        assert((false == statePending) || (elementLowPhase < statePhase));
+
+        if
+        :: (sawElementLowTidAlive) ->
+        {
+            assert((false == state[elementLowTid].pending) || (ownPhase < state[elementLowTid].phase));
+            assert((false == statePending) || (ownPhase < statePhase));
+
+            if
+            :: (helpLinearizeTid == elementLowTid) ->
+            {
+                goto test_helpee_state_FULL;
+            }
+            :: else;
+            fi
+        }
+        :: else;
+        fi
+
+        goto read_helpee_state_FULL;
+
+help_full_empty_re_read_state_FULL :
+
+        assert(statePhase != elementLowPhase);
+
+        stateValue       = -2;
+        statePhase       = state[elementLowTid].phase;
+        stateEnqueue     = state[elementLowTid].enqueue;
+        stateFullOrEmpty = state[elementLowTid].fullOrEmpty;
+        statePending     = state[elementLowTid].pending;
+        stateInProgress  = state[elementLowTid].inProgress;
+
+        printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: re-read state\n", ownTid, helpLinearizeTid, elementLowTid);
+
+        assert(elementLowPhase <= statePhase);
+
+        if
+        :: (elementLowPhase != statePhase) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: state record contains already a new operation\n", ownTid, helpLinearizeTid, elementLowTid);
+            goto help_full_empty_cas_element_low_FULL;
+        }
+        :: else;
+        fi
+
+        assert(elementLowEnqueue == stateEnqueue);
+
+        if
+        :: (false == statePending) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: operation not pending anymore\n", ownTid, helpLinearizeTid, elementLowTid);
+            goto help_full_empty_cas_element_low_FULL;
+        }
+        :: else;
+        fi
+
+help_full_empty_cas_state_FULL :
+
+        assert(elementLowPhase == statePhase);
+        assert(elementLowEnqueue == stateEnqueue);
+        assert(false == stateFullOrEmpty);
+        assert(true == statePending);
+        assert(true == stateInProgress);
+
+        if
+        :: ((statePhase       == state[elementLowTid].phase)
+         && (stateEnqueue     == state[elementLowTid].enqueue)
+         && (stateFullOrEmpty == state[elementLowTid].fullOrEmpty)
+         && (statePending     == state[elementLowTid].pending)
+         && (stateInProgress  == state[elementLowTid].inProgress)) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: state CAS succeeded\n", ownTid, helpLinearizeTid, elementLowTid);
+
+            assert((-2 == stateValue) || (stateValue == state[elementLowTid].value));
+
+            sawElementLowTidAlive = true;
+
+            state[elementLowTid].fullOrEmpty = true;
+            state[elementLowTid].pending = false;
+
+            stateFullOrEmpty = true;
+            statePending = false;
+        }
+        :: else ->
+        {
+            assert((false == state[elementLowTid].pending) || (statePhase < state[elementLowTid].phase));
+
+            printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: state CAS failed\n", ownTid, helpLinearizeTid, elementLowTid);
+
+            stateValue       = -2;
+            statePhase       = state[elementLowTid].phase;
+            stateEnqueue     = state[elementLowTid].enqueue;
+            stateFullOrEmpty = state[elementLowTid].fullOrEmpty;
+            statePending     = state[elementLowTid].pending;
+            stateInProgress  = state[elementLowTid].inProgress;
+        }
+        fi
+
+help_full_empty_cas_element_low_FULL :
+
+        assert(true == elementLowFullOrEmpty);
+
+        if
+        :: ((elementLowPhase               == rings[effectiveRix].elements[effectiveIx].lowPhase)
+         && (elementLowEnqueue             == rings[effectiveRix].elements[effectiveIx].lowEnqueue)
+         && (elementLowFullOrEmpty         == rings[effectiveRix].elements[effectiveIx].lowFullOrEmpty)
+         && (elementLowFullOrEmptyFinished == rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished)
+         && (elementLowRound               == rings[effectiveRix].elements[effectiveIx].lowRound)
+         && (elementLowDirty               == rings[effectiveRix].elements[effectiveIx].lowDirty)
+         && (elementLowTid                 == rings[effectiveRix].elements[effectiveIx].lowTid)) ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: element (low) CAS succeeded in rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
+
+            rings[effectiveRix].elements[effectiveIx].lowFullOrEmptyFinished = true;
+        }
+        :: else ->
+        {
+            printf("TID %d helpLinearizeTid %d elementLowTid %d finish full/empty: element (low) CAS failed in rings[%d][%d]\n", ownTid, helpLinearizeTid, elementLowTid, effectiveRix, effectiveIx);
+        }
+        fi
+
+        assert((false == state[elementLowTid].pending) || (elementLowPhase < state[elementLowTid].phase));
+        assert((false == statePending) || (elementLowPhase < statePhase));
+
+        if
+        :: (sawElementLowTidAlive) ->
+        {
+            assert((false == state[elementLowTid].pending) || (ownPhase < state[elementLowTid].phase));
+            assert((false == statePending) || (ownPhase < statePhase));
+
+            if
+            :: (helpLinearizeTid == elementLowTid) ->
+            {
+                goto test_helpee_state_FULL;
+            }
+            :: else;
+            fi
+        }
+        :: else;
+        fi
+
+        goto read_helpee_state_FULL;
+    }
+
+thread_end_FULL :
+
+}
+
+/*********************************************
  init process
  *********************************************/
 init
 {
-    pid pids[3];
+    pid pids[3];  // NUM_THRDS
     short idx;
 
     // initialization of the Queue
@@ -2151,7 +3553,7 @@ init
     {
         pids[0] = run thread(0, false, false);
         pids[1] = run thread(1, false, false);
-        pids[2] = run thread(2, false, false);
+        pids[2] = run thread_FULL(2, false, false);  // Full / coarse-grained thread !
         printf("init: initialized all processes\n");
     }
 
